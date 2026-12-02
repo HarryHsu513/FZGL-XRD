@@ -46,7 +46,7 @@ logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
 logging.getLogger("matplotlib.mathtext").setLevel(logging.ERROR)
 logging.getLogger("matplotlib.backends.backend_ps").setLevel(logging.ERROR)  # EPS 不支援透明度的提示
 
-APP_VERSION = "2.8"
+APP_VERSION = "3.0"
 
 # ═════════════════════════════════════════════════════════════════════════════
 # 1. 波長設定與換算（原程式碼，邏輯未更動）
@@ -1024,10 +1024,18 @@ def build_figure(S, items, dpi, warnings):
     # —— 峰位 / 晶面標註
     tol = max(0.01, S["peak_tol"])
     rot = 90 if str(S["peak_rot"]) == "90" else 0
+    n_items = len(P["effs"])
+    bad_idx = set()
+    ann = {}   # 每條曲線上的峰位標註（文字物件、符號位置），讓曲線名稱避開
     for (px, text, cidx) in parse_peaks(S["peaks"]):
         if px < x0 or px > x1 or not text:
             continue
         target = next((c for c in curves if c["idx"] == cidx), None) if cidx else None
+        if cidx and target is None:
+            # 指定的曲線目前隱藏（或不存在）→ 不畫，避免標記跳到別條曲線上
+            if cidx > n_items:
+                bad_idx.add(cidx)
+            continue
         if target is None and S["mode"] == "stack":
             # 未指定曲線：由上往下找第一條在此位置真的有峰的曲線
             target = next((c for c in reversed(curves) if has_peak(c, px, tol)), curves[-1])
@@ -1041,15 +1049,21 @@ def build_figure(S, items, dpi, warnings):
             ax.plot([px], [yy], marker=mk.group(1), ms=ms, color=col, mec=col, mew=0.6, ls="none", zorder=6,
                     clip_on=False, transform=ax.transData + ScaledTranslation(0, ms / 2 / 72, fig.dpi_scale_trans))
             fitmap[ax][1].append((px, yy, ms))
+            ann.setdefault(target["idx"], []).append((px, yy, ms))
             if mk.group(2):
                 t = ax.text(px, yy, L(mk.group(2)), rotation=rot, ha="center", va="bottom", fontsize=fs_ann,
                             color=col, zorder=6,
                             transform=ax.transData + ScaledTranslation(0, ms * 1.15 / 72, fig.dpi_scale_trans))
                 fitmap[ax][0].append(t)
+                ann[target["idx"]].append(t)
         else:
             t = ax.text(px, yy, L(text), rotation=rot, ha="center", va="bottom", fontsize=fs_ann, color=col,
                         zorder=6)
             fitmap[ax][0].append(t)
+            ann.setdefault(target["idx"], []).append(t)
+    if bad_idx:
+        warnings.append("峰位標註指定的曲線編號 %s 不存在（目前共 %d 個檔案），這些標註沒有畫出。"
+                        % ("、".join(str(i) for i in sorted(bad_idx)), n_items))
 
     # —— 自由文字
     for (fx, fy, text, color) in parse_free(S["texts"]):
@@ -1204,11 +1218,35 @@ def build_figure(S, items, dpi, warnings):
     base = {a: a.get_ylim() for a in fitmap}
     for it in range(5):
         inv = ax.transData.inverted()
+        placed = []
         for (t, c, lvl0) in clabels:  # 依文字實際寬度，放在它所覆蓋那段曲線的最高點之上
             bb = t.get_window_extent(renderer)
             xa, xb = inv.transform((bb.x0, 0))[0], inv.transform((bb.x1, 0))[0]
             m = (c["xv"] >= min(xa, xb)) & (c["xv"] <= max(xa, xb))
-            t.set_y((float(c["yp"][m].max()) if m.any() else lvl0) + S["clabel_pad"] * ref)
+            y = (float(c["yp"][m].max()) if m.any() else lvl0) + S["clabel_pad"] * ref
+            # 避開峰位符號與文字（堆疊：只看同一條曲線；重疊：所有曲線，以及先放好的曲線名稱）
+            obs = []
+            for a in (ann.get(c["idx"], []) if S["mode"] == "stack" else [a for v in ann.values() for a in v]):
+                if isinstance(a, tuple):
+                    px_, yy_, ms_ = a
+                    xd, yd = ax.transData.transform((px_, yy_))
+                    half = ms_ / 72 * fig.dpi * 0.6
+                    obs.append((xd - half, xd + half, yd, yd + ms_ / 72 * fig.dpi * 1.1))
+                elif a.get_visible() and a.get_text():
+                    ab = a.get_window_extent(renderer)
+                    obs.append((ab.x0, ab.x1, ab.y0, ab.y1))
+            obs += placed
+            pad = 2.5 / 72 * fig.dpi
+            yd = ax.transData.transform((0, y))[1]
+            for _ in range(len(obs) + 1):
+                hit = [o for o in obs if o[1] >= bb.x0 and o[0] <= bb.x1 and o[3] > yd - pad and o[2] < yd + bb.height + pad]
+                if not hit:
+                    break
+                yd = max(o[3] for o in hit) + pad
+            y = max(y, float(inv.transform((0, yd))[1]))
+            t.set_y(y)
+            if S["mode"] != "stack":
+                placed.append((bb.x0, bb.x1, yd, yd + bb.height))
         for a, (texts, marks) in fitmap.items():
             fit_text_ylim(a, base[a], texts, marks, renderer, fig.dpi)
         if panel is not None and S["panel_pos"] == "tl_out":
@@ -1482,15 +1520,22 @@ def detect_peaks(x, y):
     return dict(t=t, d=d, I=I, range=(float(x.min()), float(x.max())), noise=noise)
 
 
-def observed(S, items, iid):
+def id_xy(S, items, iid):
+    """鑑定用的圖譜：換算到 Cu Kα1 的 2θ、加上該檔案的 2θ 位移校正、依 2θ 排序。"""
     if iid not in DATA:
         raise UserError("請先選擇要鑑定的曲線。")
     it = next((i for i in items if i.get("id") == iid), {})
     d0 = DATA[iid]
-    x, y, _ = converted_xy(d0, effective(d0, S))
+    eff = effective(d0, S)
+    x, y, _ = converted_xy(d0, eff)
     x = x + (fnum(it.get("shift"), 0.0) or 0.0)
     o = np.argsort(x)
-    return detect_peaks(x[o], y[o])
+    return x[o], y[o], eff, d0
+
+
+def observed(S, items, iid):
+    x, y, _, _ = id_xy(S, items, iid)
+    return detect_peaks(x, y)
 
 
 def score_entry(e, obs, tol=ID_TOL, max_shift=ID_SHIFT, detail=False, weights=None):
@@ -1714,7 +1759,8 @@ def id_ref(a):
         raise UserError("找不到參考資料。")
     lines = ["%.4f %d %s" % (d, I, h) for d, I, h in zip(e["d"], e["I"], e["hkl"])]
     return dict(name=e["name"], src="RRUFF" if e["src"] == "R" else "AMCSD", rid=e["rid"], note=e["note"],
-                data="\n".join(lines))
+                data="\n".join(lines), d=[round(float(v), 5) for v in e["d"]], I=[round(float(v), 1) for v in e["I"]],
+                el=sorted(e["el"]))
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -2332,7 +2378,7 @@ def _inst_width(x, y):
     return lambda t: a0 + b0 * np.tan(np.radians(np.asarray(t, float) / 2))
 
 
-def quant_refit(x, y, kalpha2, phases):
+def quant_refit(x, y, kalpha2, phases, full=False):
     """
     定量用的重新擬合：已鑑定的礦物以 2θ 空間的峰形重建（半高寬隨角度變化），並逐一精修每個礦物的
     2θ 位移、晶格縮放與峰寬，回傳每個礦物 100 % 峰（Kα1）的積分強度。
@@ -2384,8 +2430,8 @@ def quant_refit(x, y, kalpha2, phases):
         cache[key] = P
         return P
 
-    def solve(par, eta):
-        """par[i] = [shift, eps, mult]；回傳 (加權殘差平方和, 各礦物 100 % 峰強度)"""
+    def solve(par, eta, want=False):
+        """par[i] = [shift, eps, mult]；回傳 (加權殘差平方和, 各礦物 100 % 峰強度[, 各礦物圖譜, 背景多項式])"""
         def build(fixed):
             cols, own, kind = [], [], []
             for i in range(n):
@@ -2420,9 +2466,13 @@ def quant_refit(x, y, kalpha2, phases):
                 break
             fixed = {**fixed, **new}
         r = ybw - A @ th
-        return float(r @ r), [float(th[np.where((own == i) & (kind != 2))[0][0]]) for i in range(n)]
+        scales = [float(th[np.where((own == i) & (kind != 2))[0][0]]) for i in range(n)]
+        if want:
+            comps = [D[:, own == i] @ th[:k][own == i] for i in range(n)]
+            return float(r @ r), scales, comps, B @ th[k:]
+        return float(r @ r), scales
 
-    par = [[float(p.get("shift", 0.0)), float(p.get("eps", 0.0)), 1.0] for p in phases]
+    par = [[float(p.get("shift") or 0.0), float(p.get("eps") or 0.0), float(p.get("mult") or 1.0)] for p in phases]
     eta = 0.5
     best = solve(par, eta)
 
@@ -2446,7 +2496,13 @@ def quant_refit(x, y, kalpha2, phases):
             s0, e0, _m = par[i]
             try_set(i, 1, [e0 + d for d in (-0.003, -0.002, -0.001, -0.0005, 0.0005, 0.001, 0.002, 0.003)])
             try_set(i, 2, [m for m in (0.6, 0.8, 1.0, 1.25, 1.6, 2.2, 3.0) if m != par[i][2]])
-    return [max(0.0, s) for s in best[1]]
+    if not full:
+        return [max(0.0, s) for s in best[1]]
+    ss, scales, comps, bgpoly = solve(par, eta, want=True)
+    base = bg + bgpoly
+    calc = base + (np.sum(comps, 0) if comps else 0.0)
+    return dict(scales=[max(0.0, v) for v in scales], par=par, eta=eta, x=x, y=y, base=base, calc=calc,
+                comps=comps, rwp=math.sqrt(ss / max(float(ybw @ ybw), 1e-30)))
 
 
 def rir_of(e):
@@ -2595,9 +2651,10 @@ def quant_methods(q, sync_wl=None):
 
 
 def quant_export(S, a):
-    q = ID_LAST.get("quant")
+    L = ID_LAST.get(a.get("id")) or {}
+    q = L.get("quant")
     if not q or not q.get("ok"):
-        raise UserError("請先執行「自動全譜辨識」。")
+        raise UserError("礦物清單中還沒有可計算的礦物。")
     o = io.StringIO()
     w = csv.writer(o)
     w.writerow(["phase", "database", "id", "tier", "wt_%", "wt_16pct", "wt_84pct", "RIR", "RIR_p10", "RIR_p90", "RIR_n_structures",
@@ -2609,28 +2666,22 @@ def quant_export(S, a):
     if q.get("amorph"):
         am = q["amorph"]
         w.writerow(["amorphous + unidentified", "", "", "", _f(am["wt"], 1), _f(am["lo"], 1), _f(am["hi"], 1)])
-    files = [("semi_quantitative.csv", "﻿" + o.getvalue()), ("methods.txt", quant_methods(q, ID_LAST.get("sync_wl")))]
-    if ID_LAST.get("png"):
-        files.append(("fit.png", ID_LAST["png"]))
-    nm = safe_name(ID_LAST.get("name") or "sample", "sample")
+    files = [("semi_quantitative.csv", "﻿" + o.getvalue()), ("methods.txt", quant_methods(q, L.get("sync_wl")))]
+    if L.get("fit"):
+        x, y, calc, base, ph = L["fit"]
+        step = max(1, len(x) // 3000)
+        files.append(("fit.png", fit_png(x[::step], y[::step], calc[::step], base[::step], ph, width_px=1800, dpi=300)))
+    nm = safe_name(L.get("name") or "sample", "sample")
     return {"name": nm + "_semi_quant.zip", "mime": "application/zip"}, make_zip(files)
 
 
 def id_auto(S, items, a):
+    """自動全譜辨識：只負責「找出有哪些礦物」；含量與擬合圖由 id_model 依使用者的礦物清單計算。"""
     import time as _time
     t0 = _time.time()
-    iid = a.get("id")
-    if iid not in DATA:
-        raise UserError("請先選擇要鑑定的曲線。")
-    it = next((i for i in items if i.get("id") == iid), {})
-    d0 = DATA[iid]
-    eff = effective(d0, S)
-    x, y, _ = converted_xy(d0, eff)
-    x = x + (fnum(it.get("shift"), 0.0) or 0.0)
-    o = np.argsort(x)
-    x, y = x[o], y[o]
-    allowed = {s for s in re.split(r"[\s,;]+", a.get("allowed") or "") if s in ELEMENTS} or None
-    required = {s for s in re.split(r"[\s,;]+", a.get("required") or "") if s in ELEMENTS} or None
+    x, y, eff, d0 = id_xy(S, items, a.get("id"))
+    allowed = {s_ for s_ in re.split(r"[\s,;]+", a.get("allowed") or "") if s_ in ELEMENTS} or None
+    required = {s_ for s_ in re.split(r"[\s,;]+", a.get("required") or "") if s_ in ELEMENTS} or None
     std_key = a.get("std") if a.get("std") in INTERNAL_STD else None
     if std_key and allowed:
         allowed |= INTERNAL_STD[std_key][1]          # 內標的元素一定要能被搜尋到
@@ -2645,20 +2696,76 @@ def id_auto(S, items, a):
         phases.append(dict(entry_info(e), tier=p["tier"], share=round(p["share"], 4), shift=round(p["shift"], 3),
                            eps=round(p["eps"], 4), alts=p["alts"], dssr=round(p.get("dssr", 0), 4),
                            uniq=p.get("uniq", 0), group=p.get("group"), po=bool(p.get("po"))))
-    png = fit_png(res["fit_t"], res["fit_obs"], res["fit_calc"], res["fit_bg"],
-                  [(p["name"], p["tier"], p["lines"]) for p in res["phases"]])
-    qp = res["phases"]
-    if qp:
-        sc = quant_refit(x, y, kalpha2, qp)
-        qp = [dict(p, scale=s) for p, s in zip(qp, sc)]
-    quant = semi_quant(qp, std_key, fnum(a.get("std_wt")))
-    ID_LAST.clear()
-    ID_LAST.update(quant=quant, png=png, name=d0.get("base") or d0["name"],
-                   sync_wl=eff["src"] if eff["type"] != "inhouse" and eff["convert"] else None)
-    if quant.get("ok"):
-        quant["methods"] = quant_methods(quant, ID_LAST["sync_wl"])
-    return dict(phases=phases, rwp=round(res["rwp"], 4), pool=res["pool"], kalpha2=kalpha2, quant=quant,
-                secs=round(_time.time() - t0, 1)), png
+    return dict(phases=phases, rwp=round(res["rwp"], 4), pool=res["pool"], kalpha2=kalpha2,
+                secs=round(_time.time() - t0, 1)), None
+
+
+def _lines_in(e, shift, eps, lo, hi, imin=1.0):
+    d = e["d"] * (1 + eps)
+    sn = L1 / (2 * d)
+    t = np.where(sn < 1, 2 * np.degrees(np.arcsin(np.clip(sn, 0, 1))), np.nan) + shift
+    m = np.isfinite(t) & (t >= lo) & (t <= hi) & (e["I"] >= imin)
+    return t[m], e["I"][m]
+
+
+def id_model(S, items, a):
+    """
+    依使用者的礦物清單（勾選的礦物）重新擬合整條圖譜：
+      各礦物的 2θ 位移、晶格縮放與峰寬都會精修 → 擬合曲線、殘差、各礦物的峰位刻度、哪些峰已被解釋、RIR 半定量。
+    陣列（2θ、觀測、背景、擬合、各礦物）以 float32 二進位回傳，供網頁畫鑑定圖。
+    """
+    iid = a.get("id")
+    x, y, eff, d0 = id_xy(S, items, iid)
+    kalpha2 = eff["type"] == "inhouse"
+    db = mindb()
+    phases = [p for p in (a.get("phases") or []) if p.get("key") in db["by_key"]]
+    seen = set()
+    phases = [p for p in phases if not (p["key"] in seen or seen.add(p["key"]))]
+    obs = detect_peaks(x, y)
+    lo, hi = obs["range"]
+    if phases:
+        R = quant_refit(x, y, kalpha2, phases, full=True)
+        base, calc, comps, par, scales, rwp = R["base"], R["calc"], R["comps"], R["par"], R["scales"], R["rwp"]
+    else:
+        step = float(np.median(np.diff(x))) or 0.02
+        base = snip_background(y, max(2, int(round(3.0 / step / 2))))
+        calc, comps, par, scales, rwp = None, [], [], [], None
+    # 已解釋 = 擬合在該峰位置達到觀測峰淨高度的一半以上；歸屬 = 貢獻最大的礦物（和圖上看到的一致）
+    owner = [None] * len(obs["t"])
+    if phases:
+        C = np.array(comps)
+        for j, t in enumerate(obs["t"]):
+            i = int(np.clip(np.searchsorted(x, t), 1, len(x) - 2))
+            w = slice(max(0, i - 2), min(len(x), i + 3))
+            net = float(np.max(y[w] - base[w]))
+            k = w.start + int(np.argmax(y[w] - base[w]))
+            if net > 0 and float(C[:, k].sum()) >= 0.5 * net:
+                owner[j] = db["by_key"][phases[int(np.argmax(C[:, k]))]["key"]]["name"]
+    out_ph, fit_ph = [], []
+    for i, p in enumerate(phases):
+        e = db["by_key"][p["key"]]
+        t, I = _lines_in(e, par[i][0], par[i][1], lo, hi)
+        out_ph.append(dict(key=p["key"], name=e["name"], shift=round(par[i][0], 4), eps=round(par[i][1], 5),
+                           mult=par[i][2], scale=scales[i], t=[round(float(v), 3) for v in t],
+                           I=[round(float(v), 1) for v in I]))
+        fit_ph.append((e["name"], p.get("tier") or "certain", t[I >= 5]))
+    std_key = a.get("std") if a.get("std") in INTERNAL_STD else None
+    sync_wl = eff["src"] if eff["type"] != "inhouse" and eff["convert"] else None
+    quant = None
+    if phases:
+        quant = semi_quant([dict(name=db["by_key"][p["key"]]["name"], key=p["key"], scale=scales[i], tier=p.get("tier"))
+                            for i, p in enumerate(phases)], std_key, fnum(a.get("std_wt")))
+        if quant.get("ok"):
+            quant["methods"] = quant_methods(quant, sync_wl)
+    ID_LAST[iid] = dict(quant=quant, name=d0.get("base") or d0["name"], sync_wl=sync_wl,
+                        fit=(x, y, calc, base, fit_ph) if calc is not None else None)
+    peaks = [dict(i=i, t=round(float(obs["t"][i]), 3), d=round(float(obs["d"][i]), 4), I=round(float(obs["I"][i]), 1),
+                  by=owner[i]) for i in range(len(obs["t"]))]
+    arrs = [x, y, base] + ([calc] + list(comps) if calc is not None else [])
+    blob = np.concatenate([np.asarray(v, dtype="<f4") for v in arrs]).tobytes()
+    return dict(n=len(x), has_calc=calc is not None, phases=out_ph, rwp=None if rwp is None else round(rwp, 4),
+                peaks=peaks, quant=quant, range=[lo, hi], kalpha2=kalpha2,
+                name=d0.get("base") or d0["name"]), blob
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -2699,7 +2806,7 @@ def rietveld_package(S, items, a):
     for xi, yi, ei in zip(x, y, esd):
         xye.write("%.5f %.4f %.4f\n" % (xi, yi, ei))
     names = [str(n).strip() for n in (a.get("phases") or []) if str(n).strip()]
-    q = ID_LAST.get("quant") or {}
+    q = (ID_LAST.get(iid) or {}).get("quant") or {}
     qwt = {r["name"]: r for r in q.get("rows", [])} if q.get("ok") else {}
     rows = io.StringIO()
     w = csv.writer(rows)
@@ -2718,7 +2825,7 @@ def rietveld_package(S, items, a):
   光源：%(src)s%(conv)s
   欄位：2θ、強度、誤差（原始檔沒有誤差欄時以 √強度 代替）。2θ 為原始波長，沒有換算。
 
-礦物：phases.csv（自動全譜辨識的結果；approx_wt%%_RIR 只是 RIR 半定量的估計，可當起始值參考）
+礦物：phases.csv（「鑑定」礦物清單中勾選的礦物；approx_wt%%_RIR 只是 RIR 半定量的估計，可當起始值參考）
 
 建議流程（Profex，免費：https://www.profex-xrd.org）
 1. 儀器設定：
@@ -3804,6 +3911,7 @@ def _api(cmd, a):
     if cmd == "remove":
         for i in a.get("ids") or []:
             DATA.pop(i, None)
+            ID_LAST.pop(i, None)
         return {"ok": True}, None
     if cmd == "render":
         S = merge_settings(S_in)
@@ -3846,6 +3954,8 @@ def _api(cmd, a):
         return id_verify(merge_settings(S_in), items, a), None
     if cmd == "id_auto":
         return id_auto(merge_settings(S_in), items, a)
+    if cmd == "id_model":
+        return id_model(merge_settings(S_in), items, a)
     if cmd == "id_ref":
         return id_ref(a), None
     if cmd == "rv_package":

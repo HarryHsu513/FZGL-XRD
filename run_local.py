@@ -14,6 +14,7 @@ import http.server
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -41,7 +42,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return super().do_GET()
         q = urllib.parse.parse_qs(u.query)
         if "ping" in q:
-            return self._send(200, json.dumps({"ok": True}).encode(), "application/json")
+            return self._send(200, json.dumps({"ok": True, "dir": HERE}).encode(), "application/json")
         params = {"lambda": "1.54056 - CuKa1", "chem": "", "submit": "Submit"}
         for k in ("ed1", "ed2", "ed3", "minmax", "st"):
             v = (q.get(k) or [""])[0].strip()
@@ -92,15 +93,55 @@ def check_files():
             say("[!] 找不到 minerals.json.gz，「鑑定」功能無法使用 / mineral database not found")
 
 
+def port_busy(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.5)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def ping(port):
+    """這個 port 上是不是已經在執行（同一個資料夾的）XRD Studio。"""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # 本機連線不經過代理伺服器
+    try:
+        with opener.open("http://127.0.0.1:%d/wm?ping=1" % port, timeout=2) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def start():
+    """
+    優先使用 8000（「我的樣式」存在瀏覽器裡，是依網址分開保存的，固定網址才找得到）。
+    8000 已經在執行這個資料夾的 XRD Studio（例如重複執行）→ 直接開啟瀏覽器；被其他程式佔用 → 改用 8001–8010。
+    """
+    for port in range(PORT, PORT + 11):
+        url = "http://127.0.0.1:%d/" % port
+        if port_busy(port):
+            info = ping(port)
+            if info and info.get("ok") and os.path.normcase(str(info.get("dir", ""))) == os.path.normcase(HERE):
+                say("XRD Studio 已經在執行：" + url + "（直接開啟瀏覽器）")
+                webbrowser.open(url)
+                return
+            continue
+        try:
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", port), functools.partial(Handler, directory=HERE))
+        except OSError:
+            continue
+        if port != PORT:
+            say("[i] %d 已被其他程式（或另一個資料夾的 XRD Studio）使用，改用 %d。" % (PORT, port))
+            say("    「我的樣式」依網址分開保存；關掉佔用 %d 的程式後重新執行，就會回到原本的網址。" % PORT)
+        say("XRD Studio: " + url + "  (Ctrl+C to stop)")
+        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+        return
+    say("[!] %d–%d 都被佔用，無法啟動。請關掉其他程式後再試。" % (PORT, PORT + 10))
+
+
 Handler.extensions_map.update({".js": "text/javascript", ".py": "text/plain; charset=utf-8", ".gz": "application/gzip"})
 check_files()
-server = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), functools.partial(Handler, directory=HERE))
-url = "http://127.0.0.1:%d/" % PORT
-say("XRD Studio: " + url + "  (Ctrl+C to stop)")
-threading.Timer(0.8, lambda: webbrowser.open(url)).start()
-try:
-    server.serve_forever()
-except KeyboardInterrupt:
-    pass
-finally:
-    server.server_close()
+start()
