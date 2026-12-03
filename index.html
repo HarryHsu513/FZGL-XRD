@@ -1400,7 +1400,7 @@ async function idQuery(){
       ? `webmineral 找到 ${r.found} 種，元素篩選後 ${r.kept} 種（依 RRUFF 驗證排序）`
       : ["127.0.0.1", "localhost"].includes(location.hostname)
         ? `${note || "未連到本機程式（run_local.py），"}改用 RRUFF 資料庫依同樣規則篩選：符合 ${r.found} 種，元素篩選後 ${r.kept} 種`
-        : `RRUFF 資料庫依三強峰規則篩選：符合 ${r.found} 種，元素篩選後 ${r.kept} 種（網頁版無法直接讀取 webmineral，可按右側按鈕對照）`};
+        : `RRUFF 資料庫依三強峰規則篩選：符合 ${r.found} 種，元素篩選後 ${r.kept} 種`};
     renderIdSearch();
     const first = r.candidates.find(c => c.in_db && c.best);
     if (first) await setPreview(st, Object.assign({}, first.best, {name:first.name, of:"search"}));
